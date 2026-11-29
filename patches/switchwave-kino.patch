@@ -1,0 +1,394 @@
+diff --git a/Makefile b/Makefile
+index c7af03c..a42d214 100644
+--- a/Makefile
++++ b/Makefile
+@@ -5,7 +5,7 @@ endif
+ APP_TITLE               :=  SwitchWave
+ APP_AUTHOR              :=  averne
+ APP_ICON                :=  icon.jpg
+-APP_VERSION             :=  1.1.2
++APP_VERSION             :=  1.1.2-kino
+ APP_COMMIT              :=  $(shell git rev-parse --short HEAD)
+ 
+ FFMPEG_CONFIG           :=  --enable-asm \
+@@ -226,7 +226,7 @@ $(ROMFS)/shaders/%_fsh.dksh: $(SHADERS)/%_fsh.glsl
+ $(ROMFS)/textures/%.bc: $(TEXTURES)/%.svg
+ 	@echo "BCn     " $@
+ 	@mkdir -p $(dir $@)
+-	@misc/gimp-bcn-convert.sh $< $@
++	@python3 misc/bc4-convert.py "$<" "$@"
+ 
+ run: $(OUTPUT)
+ 	@nxlink -r 100 -s $(OUTPUT) -p SwitchWave/SwitchWave.nro
+diff --git a/misc/bc4-convert.py b/misc/bc4-convert.py
+new file mode 100644
+index 0000000..c1a8484
+--- /dev/null
++++ b/misc/bc4-convert.py
+@@ -0,0 +1,39 @@
++#!/usr/bin/env python3
++"""Náhrada misc/gimp-bcn-convert.sh: SVG → surová data BC4 (bez DDS hlavičky), jako výstup GIMPu.
++
++Použití: bc4-convert.py vstup.svg výstup.bc   (rozměry a formát se čtou z názvu: jmeno-64*64-bc4.svg)
++Kanál = alfa ikony (ikony jsou bílé na průhledném pozadí, takže alfa = hodnota červeného kanálu po zploštění).
++"""
++import os, re, subprocess, sys
++
++vstup, vystup = sys.argv[1], sys.argv[2]
++m = re.match(r".*-(\d+)\*(\d+)-(bc\d)$", os.path.basename(vstup).rsplit(".", 1)[0])
++w, h, fmt = int(m.group(1)), int(m.group(2)), m.group(3)
++if fmt != "bc4":
++    sys.exit(f"podporováno jen bc4, ne {fmt}")
++
++rgba = subprocess.run(["magick", "-background", "none", "-density", "384", vstup,
++                       "-resize", f"{w}x{h}!", "-depth", "8", "rgba:-"], capture_output=True, check=True).stdout
++assert len(rgba) == w * h * 4, len(rgba)
++# hodnota = červená × alfa (jako zploštění na černé pozadí)
++px = [rgba[i * 4] * rgba[i * 4 + 3] // 255 for i in range(w * h)]
++
++
++def blok(vals):
++    a0, a1 = max(vals), min(vals)
++    if a0 == a1:
++        return bytes([a0, a1]) + bytes(6)
++    # režim 8 hodnot (a0 > a1): pal[0]=a0, pal[1]=a1, pal[2..7] interpolace
++    pal = [a0, a1] + [((7 - i) * a0 + i * a1) // 7 for i in range(1, 7)]
++    idx = [min(range(8), key=lambda k: abs(pal[k] - v)) for v in vals]
++    bits = 0
++    for i, k in enumerate(idx):
++        bits |= k << (3 * i)
++    return bytes([a0, a1]) + bits.to_bytes(6, "little")
++
++
++out = bytearray()
++for by in range(0, h, 4):
++    for bx in range(0, w, 4):
++        out += blok([px[(by + y) * w + bx + x] for y in range(4) for x in range(4)])
++open(vystup, "wb").write(out)
+diff --git a/src/context.hpp b/src/context.hpp
+index 03ad6c3..95d7bcb 100644
+--- a/src/context.hpp
++++ b/src/context.hpp
+@@ -76,6 +76,7 @@ class Context {
+         ErrorType last_error_type = ErrorType::Io;
+ 
+         std::string cur_file;
++        std::string cli_title;   // název filmu předaný z Kina (argv[2])
+ 
+     // Filesystem management
+     public:
+diff --git a/src/main.cpp b/src/main.cpp
+index 595a417..10fe7a8 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -15,6 +15,7 @@
+ // You should have received a copy of the GNU General Public License
+ // along with SwitchWave.  If not, see <http://www.gnu.org/licenses/>.
+ 
++#include <cctype>
+ #include <cerrno>
+ #include <cstdio>
+ #include <chrono>
+@@ -270,6 +271,9 @@ int video_loop(sw::Renderer &renderer, sw::Context &context) {
+ 
+     auto lk = std::scoped_lock(g_setup_mtx);
+ 
++    if (!context.cli_title.empty())
++        mpv_set_property_string(lmpv.get_handle(), "force-media-title", context.cli_title.c_str());
++
+     // For HTTP filesystems, pass the full HTTP URL directly to mpv
+     std::string loadfile_path = context.cur_file;
+     bool use_http_basic_preemptive_auth = false;
+@@ -424,6 +428,15 @@ int main(int argc, const char **argv) {
+ 
+     if (argc > 1)
+         context.cur_file = argv[1], context.cli_mode = true;
++    if (argc > 2) {   // Kino: argv[2] = název filmu, URL-kódovaný (%XX)
++        std::string t;
++        for (const char *c = argv[2]; *c; ++c) {
++            if (c[0] == '%' && std::isxdigit(c[1]) && std::isxdigit(c[2])) {
++                t += char(std::stoi(std::string(c + 1, 2), nullptr, 16)); c += 2;
++            } else t += *c;
++        }
++        context.cli_title = std::move(t);
++    }
+ 
+     while (!context.want_quit) {
+         if (!context.cur_file.empty()) {
+@@ -456,6 +469,13 @@ int main(int argc, const char **argv) {
+     if (context.quit_to_home_menu && !context.cli_mode)
+         __nx_applet_exit_mode = 1;
+ 
++    // Spuštěno z Kina (předalo název filmu) → po filmu se vrátit do Kina, ne do Homebrew Menu
++    if (context.cli_mode && !context.cli_title.empty() && envHasNextLoad()) {
++        constexpr auto kino = "sdmc:/switch/kino/kino.nro";
++        if (std::filesystem::exists(kino))
++            envSetNextLoad(kino, kino);
++    }
++
+     std::printf("Properly exiting\n");
+     return 0;
+ }
+diff --git a/src/ui/ui_player.cpp b/src/ui/ui_player.cpp
+index aacc1e6..12cacac 100644
+--- a/src/ui/ui_player.cpp
++++ b/src/ui/ui_player.cpp
+@@ -186,8 +186,10 @@ bool PlayerGui::update_state(PadState &pad, HidTouchScreenState &touch) {
+ 
+     // Can only run when the swkbd isn't shown so don't bother using ImGui API
+     if (!(this->menu.is_visible || this->console.is_visible)) {
+-        if (!this->seek_bar.is_visible && (down & (HidNpadButton_A | HidNpadButton_X)))
++        if (down & (HidNpadButton_A | HidNpadButton_X)) {
+             this->lmpv.set_property_async("pause", int(!this->seek_bar.pause));
++            this->seek_bar.begin_visible();
++        }
+ 
+         if (buttons & SeekBar::SeekBarPopButtons)
+             this->seek_bar.begin_visible();
+@@ -507,6 +509,9 @@ SeekBar::~SeekBar() {
+ bool SeekBar::update_state(PadState &pad, HidTouchScreenState &touch) {
+     auto now  = std::chrono::system_clock::now();
+ 
++    if (this->pause && this->is_visible)   // pozastaveno → ovládání zůstává na obrazovce
++        this->visible_start = now - std::chrono::duration_cast<std::chrono::system_clock::duration>(SeekBar::VisibleFadeIO);
++
+     if (this->is_visible && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+         this->is_visible = false, this->fadeio_alpha = 0.0f;
+ 
+@@ -534,124 +539,115 @@ void SeekBar::render() {
+     if (!this->is_visible)
+         return;
+ 
+-    auto &io    =  ImGui::GetIO();
+-    auto &style =  ImGui::GetStyle();
+-    auto &imctx = *ImGui::GetCurrentContext();
+-
+-    imctx.NavDisableHighlight = false;
+-
+-    ImGui::PushStyleVar(ImGuiStyleVar_Alpha,            this->fadeio_alpha);
+-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
+-    SW_SCOPEGUARD([] { ImGui::PopStyleVar(); });
+-    SW_SCOPEGUARD([] { ImGui::PopStyleVar(); });
+-
+-    ImGui::Begin("##seekbar", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+-        ImGuiWindowFlags_NoScrollWithMouse);
+-    ImGui::SetWindowSize(this->screen_rel_vec<ImVec2>(SeekBar::BarWidth, SeekBar::BarHeight));
+-    ImGui::SetWindowPos (this->screen_rel_vec<ImVec2>((1.0 - SeekBar::BarWidth) / 2.0, 1.0 - SeekBar::BarHeight));
+-    SW_SCOPEGUARD([] { ImGui::End(); });
+-
+-    ImGui::SetWindowFontScale(0.8 * this->scale_factor());
+-    if (auto *chap = this->get_current_chapter(); chap && !chap->title.empty())
+-        ImGui::Text("%s - %s", chap->title.c_str(), this->media_title);
+-    else
+-        ImGui::Text(this->media_title ?: "");
+-
+-    ImGui::SetWindowFontScale(this->scale_factor());
+-
+-    auto win_cursor = ImGui::GetCursorPos();
+-    auto avail = ImGui::GetWindowSize() - win_cursor;
+-
+-    auto imagebtn_padding = 2.0f * (style.FramePadding.y + style.FrameBorderSize);
+-    auto img_size = avail.y - 2*imagebtn_padding - style.FramePadding.y;
+-    ImGui::SetCursorPosY(win_cursor.y + style.FramePadding.y);
+-
+-    auto img_handle = ImGui::deko3d::makeTextureID(
+-        (this->pause ? this->play_texture : this->pause_texture).handle, true);
+-    ImColor tint_col = (ImGui::nx::getCurrentTheme() == ColorSetId_Dark) ?
+-        ImVec4(1, 1, 1, this->fadeio_alpha) : ImVec4(0, 0, 0, this->fadeio_alpha);
+-
+-    // Play/pause/skip buttons
+-    if (ImGui::ImageButton("##playpause", img_handle, ImVec2(img_size, img_size),
+-            ImVec2(0, 0), ImVec2(1, 1), ImVec4(0, 0, 0, 0), tint_col))
+-        this->lmpv.set_property_async("pause", int(!this->pause));
+-    if (this->is_appearing) {
+-        imctx.NavWindow = imctx.CurrentWindow;
+-        ImGui::SetNavID(ImGui::GetItemID(), imctx.NavLayer, 0, ImRect());
+-    }
++    // Vzhled ve stylu streamovacích služeb (úprava pro Kino): přechody, název nahoře,
++    // tenká červená lišta s jezdcem, čas, nápověda tlačítek. Kreslí se do pozadí (pod menu Y).
++    auto &io  = ImGui::GetIO();
++    float a   = this->fadeio_alpha;
++    float W   = this->renderer.image_width, H = this->renderer.image_height;
++    float sf  = this->scale_factor();
++    auto *bg  = ImGui::GetBackgroundDrawList();
++    auto *fnt = ImGui::GetFont();
++    auto  rgba = [a](float r, float g, float b, float al) -> ImU32 { return ImColor(r, g, b, al * a); };
++
++    auto fmt_cas = [](double t, char *buf, std::size_t n) {
++        auto s = std::uint32_t(t < 0 ? 0 : t);
++        if (s >= 3600) std::snprintf(buf, n, "%u:%02u:%02u", s / 3600, s / 60 % 60, s % 60);
++        else           std::snprintf(buf, n, "%u:%02u", s / 60, s % 60);
++    };
+ 
+-    ImGui::SameLine();
+-    if (ImGui::ImageButton("##previousbtn", ImGui::deko3d::makeTextureID(this->previous_texture.handle, true),
+-            ImVec2{img_size, img_size}, ImVec2(0, 0), ImVec2(1, 1), ImVec4(0, 0, 0, 0), tint_col)) {
+-        this->lmpv.command_async("playlist-prev", "weak");
+-    }
++    // přechody
++    bg->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(W, 0.22f * H),
++        rgba(0, 0, 0, 0.75f), rgba(0, 0, 0, 0.75f), rgba(0, 0, 0, 0), rgba(0, 0, 0, 0));
++    bg->AddRectFilledMultiColor(ImVec2(0, 0.58f * H), ImVec2(W, H),
++        rgba(0, 0, 0, 0), rgba(0, 0, 0, 0), rgba(0, 0, 0, 0.88f), rgba(0, 0, 0, 0.88f));
+ 
+-    ImGui::SameLine();
+-    if (ImGui::ImageButton("##nextbtn",     ImGui::deko3d::makeTextureID(this->next_texture.handle,     true),
+-            ImVec2{img_size, img_size}, ImVec2(0, 0), ImVec2(1, 1), ImVec4(0, 0, 0, 0), tint_col)) {
+-        this->lmpv.command_async("playlist-next", "weak");
++    // název (a kapitola)
++    float okraj = 0.045f * W;
++    {
++        char nazev[512];
++        auto *chap = this->get_current_chapter();
++        if (chap && !chap->title.empty())
++            std::snprintf(nazev, sizeof nazev, "%s – %s", this->media_title ?: "", chap->title.c_str());
++        else
++            std::snprintf(nazev, sizeof nazev, "%s", this->media_title ?: "");
++        float fs = 30.0f * sf, y = 0.05f * H;
++        // šipka zpět
++        float cy = y + fs * 0.55f, sx = okraj;
++        bg->AddLine(ImVec2(sx + 10 * sf, cy - 9 * sf), ImVec2(sx, cy), rgba(1, 1, 1, 0.9f), 3.0f * sf);
++        bg->AddLine(ImVec2(sx, cy), ImVec2(sx + 10 * sf, cy + 9 * sf), rgba(1, 1, 1, 0.9f), 3.0f * sf);
++        bg->AddText(fnt, fs, ImVec2(okraj + 30 * sf, y), rgba(1, 1, 1, 1), nazev);
+     }
+ 
+-    ImGui::SameLine(); ImGui::SetCursorPosY(win_cursor.y);
+-    auto text_ypos = win_cursor.y + (avail.y - ImGui::GetFontSize()) / 2.0f;
+-
+-    // Current timestamp
+-    ImGui::SetCursorPosY(text_ypos);
+-    ImGui::Text("%02u:%02u:%02u", FORMAT_TIME(std::uint32_t(this->time_pos)));
+-
+-    // Seek bar
+-    ImGui::SameLine(); ImGui::SetCursorPosY(win_cursor.y + std::floor(SeekBar::SeekBarContourPx / 2));
+-    auto seekbar_padding = ImVec2(this->screen_rel_height(SeekBar::SeekBarPadding),
+-        this->screen_rel_height(SeekBar::SeekBarPadding));
+-    auto scr_cursor  = ImGui::GetCursorScreenPos();
+-    auto bb          = ImRect(scr_cursor, scr_cursor + ImVec2(this->screen_rel_width(SeekBar::SeekBarWidth), avail.y - SeekBar::SeekBarContourPx + 1));
+-    auto interior_bb = ImRect(bb.Min + seekbar_padding, bb.Max - seekbar_padding);
+-
+-    ImGui::ItemSize(bb);
+-    ImGui::ItemAdd(bb, ImGui::GetID("##seekbar"), nullptr, ImGuiItemFlags_Disabled);
+-
+-    auto ts_to_seekbar_pos = [this, &interior_bb](double timestamp) {
+-        return std::round(interior_bb.Min.x +
+-            interior_bb.GetWidth() * float(timestamp) / float(this->duration));
+-    };
+-
+-    auto seekbar_pos_to_ts = [this, &interior_bb](float x) {
+-        return (x - interior_bb.Min.x) / interior_bb.GetWidth() * float(this->duration);
++    // lišta průběhu
++    float bar_y = H - 0.14f * H, bar_h = 6.0f * sf;
++    ImVec2 b0(okraj, bar_y - bar_h / 2), b1(W - okraj, bar_y + bar_h / 2);
++    float bw = b1.x - b0.x;
++    auto ts_x = [&](double t) { return b0.x + bw * float(this->duration > 0 ? t / this->duration : 0); };
++
++    bg->AddRectFilled(b0, b1, rgba(1, 1, 1, 0.25f), bar_h / 2);
++    for (auto &range: this->seekable_ranges)   // načtená část
++        bg->AddRectFilled(ImVec2(ts_x(range.start), b0.y), ImVec2(ts_x(range.end), b1.y), rgba(1, 1, 1, 0.40f), bar_h / 2);
++    float px = b0.x + bw * float(this->percent_pos) / 100.0f;
++    bg->AddRectFilled(b0, ImVec2(px, b1.y), rgba(229 / 255.0f, 9 / 255.0f, 20 / 255.0f, 1), bar_h / 2);
++    for (auto &chapter: this->chapters)        // kapitoly = drobné mezery
++        if (chapter.time > 0.0)
++            bg->AddRectFilled(ImVec2(ts_x(chapter.time) - 1.5f * sf, b0.y), ImVec2(ts_x(chapter.time) + 1.5f * sf, b1.y), rgba(0, 0, 0, 0.6f));
++    bg->AddCircleFilled(ImVec2(px, bar_y), 11.0f * sf, rgba(0, 0, 0, 0.35f), 32);
++    bg->AddCircleFilled(ImVec2(px, bar_y), 9.0f * sf, rgba(229 / 255.0f, 9 / 255.0f, 20 / 255.0f, 1), 32);
++
++    // ovládací řada: přehrát/pauza, předchozí/další, čas
++    float row_y = H - 0.065f * H, ic = 34.0f * sf, x = okraj;
++    auto ikona = [&](Renderer::Texture &t, float size) {
++        bg->AddImage(ImGui::deko3d::makeTextureID(t.handle, true), ImVec2(x, row_y - size / 2), ImVec2(x + size, row_y + size / 2),
++            ImVec2(0, 0), ImVec2(1, 1), rgba(1, 1, 1, 1));
++        x += size + 22 * sf;
+     };
+-
+-    if (io.MouseDown[0] && interior_bb.Contains(io.MousePos) && interior_bb.Contains(io.MouseClickedPos[0])) {
+-        this->begin_visible();
+-        this->lmpv.set_property_async("time-pos", double(seekbar_pos_to_ts(io.MousePos.x)));
++    ikona(this->pause ? this->play_texture : this->pause_texture, ic);
++    char t1[32], t2[32], cas[80];
++    fmt_cas(this->time_pos, t1, sizeof t1); fmt_cas(this->duration, t2, sizeof t2);
++    std::snprintf(cas, sizeof cas, "%s / %s", t1, t2);
++    float ts = 24.0f * sf;
++    bg->AddText(fnt, ts, ImVec2(x + 6 * sf, row_y - ts / 2 - 1), rgba(1, 1, 1, 1), cas);
++
++    // nápověda tlačítek vpravo
++    struct { const char *k, *t; } napoveda[] = { {"L R", "±5 s"}, {"ZL ZR", "±1 min"}, {"Y", "Zvuk a titulky"}, {"+", "Zpět"} };
++    float hx = W - okraj, hs = 19.0f * sf;
++    for (int i = int(std::size(napoveda)) - 1; i >= 0; --i) {
++        auto tw = fnt->CalcTextSizeA(hs, FLT_MAX, 0, napoveda[i].t).x;
++        auto kw = fnt->CalcTextSizeA(hs * 0.9f, FLT_MAX, 0, napoveda[i].k).x;
++        float pill = std::max(kw + 14 * sf, 26 * sf);
++        hx -= tw;
++        bg->AddText(fnt, hs, ImVec2(hx, row_y - hs / 2 - 1), rgba(0.85f, 0.85f, 0.85f, 1), napoveda[i].t);
++        hx -= 8 * sf + pill;
++        bg->AddRectFilled(ImVec2(hx, row_y - 13 * sf), ImVec2(hx + pill, row_y + 13 * sf), rgba(0.85f, 0.85f, 0.85f, 1), 13 * sf);
++        bg->AddText(fnt, hs * 0.9f, ImVec2(hx + (pill - kw) / 2, row_y - hs * 0.45f - 1), rgba(0.05f, 0.05f, 0.05f, 1), napoveda[i].k);
++        hx -= 26 * sf;
+     }
+ 
+-    auto *list = ImGui::GetWindowDrawList();
+-    list->AddRect(bb.Min, bb.Max, ImGui::GetColorU32(ImGuiCol_Button), 0, 0, SeekBar::SeekBarContourPx);
+-
+-    // Avoid using AddRectFilled to get subpixel vertex positioning
+-    list->PathRect(interior_bb.Min,
+-        ImVec2{interior_bb.Min.x + interior_bb.GetWidth() * float(this->percent_pos) / 100.0f, interior_bb.Max.y});
+-    list->PathFillConvex(ImGui::GetColorU32(ImGuiCol_ButtonActive));
+-
+-    // Chapters
+-    for (auto &chapter: this->chapters) {
+-        // Skip the first chapter
+-        if (chapter.time == 0.0)
+-            continue;
+-
+-        auto pos_x = ts_to_seekbar_pos(chapter.time);
+-        list->AddLine(ImVec2{pos_x, interior_bb.Min.y},
+-            ImVec2{pos_x, interior_bb.Max.y}, tint_col, SeekBar::SeekBarLinesWidthPx);
++    // pozastaveno: velká ikona uprostřed
++    if (this->pause) {
++        float r = 0.075f * H;
++        bg->AddCircleFilled(ImVec2(W / 2, H / 2), r, rgba(0, 0, 0, 0.45f), 48);
++        float is = r * 1.1f;
++        bg->AddImage(ImGui::deko3d::makeTextureID(this->play_texture.handle, true),
++            ImVec2(W / 2 - is / 2 + r * 0.08f, H / 2 - is / 2), ImVec2(W / 2 + is / 2 + r * 0.08f, H / 2 + is / 2),
++            ImVec2(0, 0), ImVec2(1, 1), rgba(1, 1, 1, 0.95f));
+     }
+ 
+-    auto pos_y = interior_bb.GetCenter().y;
+-    for (auto &range: this->seekable_ranges) {
+-        list->AddLine(ImVec2{ts_to_seekbar_pos(range.start), pos_y},
+-            ImVec2{ts_to_seekbar_pos(range.end), pos_y}, tint_col, SeekBar::SeekBarLinesWidthPx);
++    // dotyk: posun po liště / klepnutí na ikonu přehrát
++    if (io.MouseDown[0]) {
++        auto m = io.MousePos, c = io.MouseClickedPos[0];
++        bool na_liste = c.y > bar_y - 30 * sf && c.y < bar_y + 30 * sf && c.x >= b0.x && c.x <= b1.x;
++        if (na_liste && m.x >= b0.x && m.x <= b1.x) {
++            this->begin_visible();
++            this->lmpv.set_property_async("time-pos", double((m.x - b0.x) / bw * float(this->duration)));
++        }
++    }
++    if (ImGui::IsMouseClicked(0)) {
++        auto c = io.MouseClickedPos[0];
++        if (c.x >= okraj && c.x <= okraj + ic && std::abs(c.y - row_y) < ic)
++            this->lmpv.set_property_async("pause", int(!this->pause));
+     }
+-
+-    // Total duration
+-    ImGui::SameLine(); ImGui::SetCursorPosY(text_ypos);
+-    ImGui::Text("%02u:%02u:%02u", FORMAT_TIME(std::uint32_t(this->duration)));
+ }
+ 
+ PlayerMenu::PlayerMenu(Renderer &renderer, Context &context, LibmpvController &lmpv):
+diff --git a/src/ui/ui_player.hpp b/src/ui/ui_player.hpp
+index d8c89ff..0a9b925 100644
+--- a/src/ui/ui_player.hpp
++++ b/src/ui/ui_player.hpp
+@@ -76,7 +76,7 @@ class SeekBar final: public Widget {
+         };
+ 
+     public:
+-        constexpr static FloatUS VisibleDelay         = 3s;
++        constexpr static FloatUS VisibleDelay         = 4s;
+         constexpr static FloatUS VisibleFadeIO        = 0.2s;
+         constexpr static float   BarWidth             = 1.0;
+         constexpr static float   BarHeight            = 0.10;

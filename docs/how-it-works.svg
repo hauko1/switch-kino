@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="230" viewBox="0 0 1200 230" font-family="Segoe UI, Helvetica Neue, Noto Sans, DejaVu Sans, sans-serif">
+  <rect width="1200" height="230" rx="18" fill="#121012"/>
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L10 5L0 10z" fill="#6e6d76"/></marker></defs>
+  <g font-size="15" fill="#a09fa8">
+    <g transform="translate(30 40)">
+      <rect width="250" height="120" rx="12" fill="#221c1e"/>
+      <text x="20" y="36" font-size="13" fill="#e50914" font-weight="700">1</text>
+      <text x="20" y="64" font-size="19" fill="#f2f1f5" font-weight="700">Movies in a folder</text>
+      <text x="20" y="90">subtitles too, if you have them</text>
+    </g>
+    <g transform="translate(320 40)">
+      <rect width="250" height="120" rx="12" fill="#221c1e"/>
+      <text x="20" y="36" font-size="13" fill="#e50914" font-weight="700">2</text>
+      <text x="20" y="64" font-size="19" fill="#f2f1f5" font-weight="700">kino_sd.py copies them</text>
+      <text x="20" y="90">poster, title, plot from Wikipedia</text>
+    </g>
+    <g transform="translate(610 40)">
+      <rect width="250" height="120" rx="12" fill="#221c1e"/>
+      <text x="20" y="36" font-size="13" fill="#e50914" font-weight="700">3</text>
+      <text x="20" y="64" font-size="19" fill="#f2f1f5" font-weight="700">Pick a movie in Kino</text>
+      <text x="20" y="90">on the Switch, press A</text>
+    </g>
+    <g transform="translate(900 40)">
+      <rect width="270" height="120" rx="12" fill="#221c1e"/>
+      <text x="20" y="36" font-size="13" fill="#e50914" font-weight="700">4</text>
+      <text x="20" y="64" font-size="19" fill="#f2f1f5" font-weight="700">SwitchWave plays it</text>
+      <text x="20" y="90">press + and you're back in Kino</text>
+    </g>
+    <line x1="284" y1="100" x2="314" y2="100" stroke="#6e6d76" stroke-width="2" marker-end="url(#a)"/>
+    <line x1="574" y1="100" x2="604" y2="100" stroke="#6e6d76" stroke-width="2" marker-end="url(#a)"/>
+    <line x1="864" y1="100" x2="894" y2="100" stroke="#6e6d76" stroke-width="2" marker-end="url(#a)"/>
+    <text x="30" y="200" font-size="15">Everything stays on your PC and your SD card. No account, no server, no streaming.</text>
+  </g>
+</svg>

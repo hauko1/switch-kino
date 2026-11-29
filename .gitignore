@@ -1,0 +1,18 @@
+# sestavení
+build/
+*.elf
+*.nro
+*.nacp
+*.nso
+*.pfs0
+# cizí balíky a sestavení SwitchWave (stahují se zvlášť)
+nxmp/
+switchwave/
+switchwave-src/
+switchwave-deps/
+# osobní data – nikdy do repa
+zaloha/
+zmensene/
+pc/sloucit_oddily.sh
+__pycache__/
+*.pyc
